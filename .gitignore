@@ -4,3 +4,9 @@ config.json
 .env
 .DS_Store
 *.log
+.vscode/
+
+chat_history.md
+security_audit.md
+ui_language_support.md
+report.pdf
