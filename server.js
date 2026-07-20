@@ -49,7 +49,7 @@ const LOG_TRANSLATIONS = {
   'إرسال PDF إلى الذكاء الاصطناعي...': 'Sending PDF to AI...',
   '✓ NFR موجودة — إعادة استخدامها': '✓ NFR exists — reusing',
   'Auto-generate معطّل — تم الاستلام فقط': 'Auto-generate disabled — only received',
-  'لا يمكن التوليد: مفتاح Anthropic غير مضبوط': 'Cannot generate: Anthropic key not set',
+  'لا يمكن التوليد: موديل Ollama غير مضبوط': 'Cannot generate: Ollama model not set',
   'تحويل payload Nashmi إلى brief نصي...': 'Converting Nashmi payload to text brief...',
   'تم الإرسال إلى Nashmi ✓': 'Sent to Nashmi successfully ✓',
   'تم حفظ الإعدادات': 'Settings saved'
@@ -177,7 +177,7 @@ app.get('/config', (_req, res) => {
   const nashmi = getNashmiConfig();
   res.json({
     hasKey:      !!key,
-    maskedKey:   key ? `sk-...${key.slice(-4)}` : null,
+    maskedKey:   key ? `${key.slice(-4)}` : null,
     srsLanguage: getSrsLanguage(),
     nashmi: {
       baseUrl:     nashmi.baseUrl,
@@ -192,8 +192,6 @@ app.get('/config', (_req, res) => {
 app.post('/config', (req, res) => {
   const { apiKey, nashmiUrl, nashmiKey, nashmiOrgId, nashmiAutoGen, srsLanguage } = req.body;
   if (apiKey !== undefined) {
-    if (!apiKey.trim().startsWith('sk-'))
-      return res.status(400).json({ error: 'مفتاح Anthropic غير صالح — يجب أن يبدأ بـ sk-' });
     saveApiKey(apiKey.trim());
   }
   if (srsLanguage !== undefined) saveSrsLanguage(srsLanguage);
@@ -206,13 +204,21 @@ app.post('/config', (req, res) => {
 
 app.post('/config/test', async (req, res) => {
   const { apiKey } = req.body;
-  if (apiKey) saveApiKey(apiKey.trim());
+  const model = apiKey ? apiKey.trim() : getApiKey();
+  const url = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
   try {
-    const { default: Anthropic } = await import('@anthropic-ai/sdk');
-    const client = new Anthropic({ apiKey: getApiKey() });
-    await client.messages.create({ model: 'claude-haiku-4-5-20251001', max_tokens: 10, messages: [{ role:'user', content:'hi' }] });
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+    const response = await fetch(`${url}/api/tags`).then(r => r.json());
+    const models = response.models || [];
+    const exists = models.some(m => m.name === model || m.name.startsWith(model + ':'));
+    if (exists) {
+      if (apiKey) saveApiKey(model);
+      res.json({ ok: true });
+    } else {
+      res.status(400).json({ error: `Model '${model}' not found in Ollama. Available models: ${models.map(m => m.name).join(', ')}` });
+    }
+  } catch (e) {
+    res.status(400).json({ error: `Failed to connect to Ollama at ${url}: ${e.message}` });
+  }
 });
 
 // ── Generate helpers ──────────────────────────────────────────────────────────
@@ -256,13 +262,13 @@ async function runGenerate(reqId, briefText, res, downloadName) {
 
 // ── POST /brief/preview — reformulate brief, surface gaps, no SRS yet ─────────
 app.post('/brief/preview', claudeRateLimiter, async (req, res) => {
-  const { briefText } = req.body;
+  const { briefText, uiLang } = req.body;
   if (!briefText || briefText.trim().length < 20)
     return res.status(400).json({ ok: false, error: 'يرجى إدخال نص لا يقل عن 20 حرفاً' });
   if (!getApiKey())
-    return res.status(400).json({ ok: false, error: 'أضف مفتاح Anthropic API من تبويب الإعدادات' });
+    return res.status(400).json({ ok: false, error: 'أضف مفتاح Ollama Model من تبويب الإعدادات' });
   try {
-    const preview = await previewBrief(briefText.trim());
+    const preview = await previewBrief(briefText.trim(), uiLang);
     res.json({ ok: true, preview, refinedBrief: briefText.trim() });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -271,11 +277,11 @@ app.post('/brief/preview', claudeRateLimiter, async (req, res) => {
 
 // ── POST /brief/refine — apply user correction, return updated preview ─────────
 app.post('/brief/refine', claudeRateLimiter, async (req, res) => {
-  const { briefText, correction } = req.body;
+  const { briefText, correction, uiLang } = req.body;
   if (!briefText || !correction)
     return res.status(400).json({ ok: false, error: 'briefText و correction مطلوبان' });
   try {
-    const result = await refineBriefPreview(briefText.trim(), correction.trim());
+    const result = await refineBriefPreview(briefText.trim(), correction.trim(), uiLang);
     res.json({ ok: true, preview: result.preview, refinedBrief: result.refinedBrief });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -285,9 +291,10 @@ app.post('/brief/refine', claudeRateLimiter, async (req, res) => {
 // ── POST /brief/preview-pdf — preview from PDF before full generation ──────────
 app.post('/brief/preview-pdf', upload.single('pdf'), claudeRateLimiter, async (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: 'ملف PDF مطلوب' });
-  if (!getApiKey()) return res.status(400).json({ ok: false, error: 'أضف مفتاح Anthropic API من تبويب الإعدادات' });
+  if (!getApiKey()) return res.status(400).json({ ok: false, error: 'أضف مفتاح Ollama Model من تبويب الإعدادات' });
   try {
-    const preview = await previewPdfNative({ type: 'base64', value: req.file.buffer.toString('base64') });
+    const uiLang = req.body?.uiLang || 'ar';
+    const preview = await previewPdfNative({ type: 'base64', value: req.file.buffer.toString('base64') }, uiLang);
     // Store PDF buffer temporarily for later generation on approval
     const pdfId = randomUUID();
     pdfPreviewCache.set(pdfId, req.file.buffer);
@@ -308,7 +315,7 @@ app.post('/generate/text', claudeRateLimiter, async (req, res) => {
     reqLanguages.set(reqId, isAr ? 'ar' : 'en');
   }
   if (!brief || brief.trim().length < 20) return res.status(400).json({ error: 'يرجى إدخال نص لا يقل عن 20 حرفاً' });
-  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Anthropic API من تبويب الإعدادات' });
+  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Ollama Model من تبويب الإعدادات' });
   try {
     emit(reqId, 'step', 'استلام النص...');
     const { outPath, fname } = await runGenerate(reqId, brief.trim(), res);
@@ -327,7 +334,7 @@ app.post('/generate/pdf-approved', claudeRateLimiter, async (req, res) => {
   }
   const pdfBuffer = pdfPreviewCache.get(pdfId);
   if (!pdfBuffer) return res.status(400).json({ error: 'انتهت صلاحية الـ PDF أو المعرّف غير صحيح — أعد رفع الملف' });
-  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Anthropic API من تبويب الإعدادات' });
+  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Ollama Model من تبويب الإعدادات' });
   try {
     emit(rId, 'step', 'تأكيد المستخدم — بدء توليد SRS من PDF...');
     emit(rId, 'step', 'إرسال PDF إلى الذكاء الاصطناعي...');
@@ -367,11 +374,11 @@ app.post('/generate/pdf', upload.single('pdf'), claudeRateLimiter, async (req, r
   const uiLang = req.body?.uiLang || 'ar';
   reqLanguages.set(reqId, uiLang);
   if (!req.file)    return res.status(400).json({ error: 'لم يتم رفع ملف PDF' });
-  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Anthropic API من تبويب الإعدادات' });
+  if (!getApiKey()) return res.status(400).json({ error: 'أضف مفتاح Ollama Model من تبويب الإعدادات' });
   try {
     emit(reqId, 'step', `استلام PDF: ${req.file.originalname} (${(req.file.size/1024).toFixed(0)} KB)`);
     emit(reqId, 'step', 'إرسال PDF إلى الذكاء الاصطناعي...');
-    const data = await expandPdfNative({ type:'base64', value: req.file.buffer.toString('base64') }, getSrsLanguage());
+    const data = await expandPdfNative({ type:'base64', value: req.file.buffer.toString('base64') }, uiLang || getSrsLanguage());
     
     // Auto-detect language from generated data if not already mapped by uiLang
     if (!reqLanguages.has(reqId)) {
@@ -433,7 +440,7 @@ app.post('/nashmi/webhook', upload.single('pdf_file'), async (req, res) => {
     return;
   }
   if (!getApiKey()) {
-    emit(reqId, 'error', 'لا يمكن التوليد: مفتاح Anthropic غير مضبوط');
+    emit(reqId, 'error', 'لا يمكن التوليد: موديل Ollama غير مضبوط');
     return;
   }
 
@@ -584,7 +591,7 @@ const HTML = `<!DOCTYPE html>
 <!-- No-key banner -->
 <div id="no-key-banner" class="hidden bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex items-center gap-3 justify-center text-sm">
   <span>🔑</span>
-  <span class="text-amber-800 font-semibold" data-i18n="errNoKey">لم يتم إعداد مفتاح Anthropic API —</span>
+  <span class="text-amber-800 font-semibold" data-i18n="errNoKey">لم يتم إعداد مفتاح Ollama Model —</span>
   <button onclick="switchTab('settings')" class="text-blue-700 underline font-bold" data-i18n="tabSettings">الإعدادات</button>
 </div>
 
@@ -604,7 +611,7 @@ const HTML = `<!DOCTYPE html>
     <div class="flex items-center gap-3 text-xs">
       <button id="theme-btn" onclick="toggleTheme()" class="bg-blue-800 hover:bg-blue-600 text-white rounded-lg p-1.5 shrink-0 transition-all active:scale-95" title="Toggle Theme">🌙</button>
       <button id="ui-lang-btn" onclick="toggleUILanguage()" class="bg-blue-800 hover:bg-blue-600 text-white font-bold rounded-lg px-2 py-1 shrink-0 transition-all active:scale-95">EN</button>
-      <span id="anthropic-badge" class="px-2 py-1 rounded-full text-white font-bold badge-err">Anthropic ✗</span>
+      <span id="anthropic-badge" class="px-2 py-1 rounded-full text-white font-bold badge-err">Ollama ✗</span>
       <span id="nashmi-badge"    class="px-2 py-1 rounded-full text-white font-bold badge-warn">Nashmi –</span>
     </div>
   </div>
@@ -868,10 +875,10 @@ const HTML = `<!DOCTYPE html>
         <div>
           <h3 class="font-bold text-gray-800 mb-3 text-sm flex items-center gap-2">
             <span class="w-5 h-5 bg-gray-800 text-white rounded text-xs flex items-center justify-center font-mono">A</span>
-            <span data-i18n="settingsAnthropic">Anthropic API</span>
+            <span data-i18n="settingsAnthropic">Ollama Model</span>
           </h3>
           <div class="flex gap-2">
-            <input id="api-key-input" type="password" dir="ltr" data-i18n-placeholder="keyPlaceholder" placeholder="sk-ant-api03-..."
+            <input id="api-key-input" type="password" dir="ltr" data-i18n-placeholder="keyPlaceholder" placeholder="gemma4:e4b"
               class="flex-1 border border-gray-300 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-400">
             <button onclick="toggleVis('api-key-input','eye-btn')" id="eye-btn"
               class="px-3 border border-gray-300 rounded-xl text-sm hover:bg-gray-50">👁</button>
@@ -1001,7 +1008,7 @@ const HTML = `<!DOCTYPE html>
       btnPushNashmiManual: "📤 إرسال إلى Nashmi",
       debugTitle: "أحداث مباشرة",
       debugClear: "مسح",
-      settingsAnthropic: "Anthropic API",
+      settingsAnthropic: "Ollama Model",
       settingsSave: "💾 حفظ",
       settingsTest: "🧪 اختبار",
       settingsNashmiUrl: "Base URL",
@@ -1027,13 +1034,13 @@ const HTML = `<!DOCTYPE html>
       colAssumption: "الافتراض المُتخذ",
       pcInts: "التكاملات:",
       errPdfOnly: "يرجى اختيار ملف PDF فقط",
-      errNoKey: "لم يتم إعداد مفتاح Anthropic API —",
+      errNoKey: "لم يتم إعداد مفتاح Ollama Model —",
       spinnerPreview: "جاري تحليل الطلب...",
       spinnerPdf: "جاري قراءة PDF...",
       sseBadgeConnected: "متصل",
       sseBadgeDisconnected: "غير متصل",
       toastErrorTitle: "خطأ",
-      keyPlaceholder: "sk-ant-api03-...",
+      keyPlaceholder: "gemma4:e4b",
       nashmiKeyPlaceholder: "nashmi_secret_...",
       orgPlaceholder: "1"
     },
@@ -1069,7 +1076,7 @@ const HTML = `<!DOCTYPE html>
       btnPushNashmiManual: "📤 Send to Nashmi",
       debugTitle: "Live Events",
       debugClear: "Clear",
-      settingsAnthropic: "Anthropic API",
+      settingsAnthropic: "Ollama Model",
       settingsSave: "💾 Save",
       settingsTest: "🧪 Test",
       settingsNashmiUrl: "Base URL",
@@ -1095,13 +1102,13 @@ const HTML = `<!DOCTYPE html>
       colAssumption: "Assumption Made",
       pcInts: "Integrations:",
       errPdfOnly: "Please select a PDF file only",
-      errNoKey: "Anthropic API key is not configured —",
+      errNoKey: "Ollama model is not configured —",
       spinnerPreview: "Analyzing request...",
       spinnerPdf: "Reading PDF...",
       sseBadgeConnected: "Connected",
       sseBadgeDisconnected: "Disconnected",
       toastErrorTitle: "Error",
-      keyPlaceholder: "sk-ant-api03-...",
+      keyPlaceholder: "gemma4:e4b",
       nashmiKeyPlaceholder: "nashmi_secret_...",
       orgPlaceholder: "1"
     }
@@ -1312,11 +1319,11 @@ const HTML = `<!DOCTYPE html>
     // Anthropic badge
     const ab = document.getElementById('anthropic-badge');
     if (r.hasKey) {
-      ab.textContent = 'Anthropic ✓'; ab.className = 'px-2 py-1 rounded-full text-white font-bold text-xs badge-ok';
+      ab.textContent = 'Ollama ✓'; ab.className = 'px-2 py-1 rounded-full text-white font-bold text-xs badge-ok';
       document.getElementById('no-key-banner').classList.add('hidden');
       document.getElementById('key-current').textContent = 'الحالي: ' + r.maskedKey;
     } else {
-      ab.textContent = 'Anthropic ✗'; ab.className = 'px-2 py-1 rounded-full text-white font-bold text-xs badge-err';
+      ab.textContent = 'Ollama ✗'; ab.className = 'px-2 py-1 rounded-full text-white font-bold text-xs badge-err';
       document.getElementById('no-key-banner').classList.remove('hidden');
     }
 
@@ -1963,7 +1970,7 @@ server.listen(PORT, HOST, () => {
   console.log('║        SRS Builder — Ready               ║');
   console.log('╠══════════════════════════════════════════╣');
   console.log(`║  URL:     ${protocol}://${HOST}:${PORT}         ║`);
-  console.log('║  Anthropic: ' + (key     ? '✓ configured        ' : '✗ open Settings tab  ') + '       ║');
+  console.log('║  Ollama:    ' + (key     ? '✓ configured        ' : '✗ open Settings tab  ') + '       ║');
   console.log('║  Nashmi:    ' + (nashmi.key ? '✓ configured        ' : '✗ open Settings tab  ') + '       ║');
   console.log('║  Webhook: /nashmi/webhook               ║');
   console.log('╚══════════════════════════════════════════╝\n');

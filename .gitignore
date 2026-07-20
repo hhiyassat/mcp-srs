@@ -10,3 +10,7 @@ chat_history.md
 security_audit.md
 ui_language_support.md
 report.pdf
+failed_response*.txt
+report.pdf
+*.pdf
+*.docx
