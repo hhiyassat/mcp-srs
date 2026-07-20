@@ -57,12 +57,22 @@ const bullet = (boldText, normalText) => new Paragraph({
 });
 
 // Table Cell Helper
-const cell = (children, o = {}) => new TableCell({
-  borders: BORDERS,
-  margins: { top: 100, bottom: 100, left: 140, right: 140 },
-  children: Array.isArray(children) ? children : [p(children, { spacing: { after: 0 } })],
-  ...o
-});
+const cell = (children, o = {}) => {
+  let cellChildren;
+  if (Array.isArray(children)) {
+    cellChildren = children;
+  } else if (children && typeof children === 'object' && children.constructor.name === 'Paragraph') {
+    cellChildren = [children];
+  } else {
+    cellChildren = [p(children, { spacing: { after: 0 } })];
+  }
+  return new TableCell({
+    borders: BORDERS,
+    margins: { top: 100, bottom: 100, left: 140, right: 140 },
+    children: cellChildren,
+    ...o
+  });
+};
 
 const doc = new Document({
   sections: [{
@@ -123,7 +133,7 @@ const doc = new Document({
           new TableRow({
             children: [
               cell([p([t("OLLAMA_MODEL"), tMuted("\n(replaces ANTHROPIC_API_KEY)", { size: 18 })])]),
-              cell(p(t("REQUIRED", { bold: true, color: RED_TEXT })), { shading: { fill: RED_BG, type: ShadingType.CLEAR } }),
+              cell(t("REQUIRED", { bold: true, color: RED_TEXT }), { shading: { fill: RED_BG, type: ShadingType.CLEAR } }),
               cell(t("Used to identify the local Ollama model name (default: 'gemma4:e4b') to generate and expand SRS documents. If the model is not loaded in Ollama or missing, the UI warns the user and endpoints return error responses."))
             ]
           }),
@@ -131,7 +141,7 @@ const doc = new Document({
           new TableRow({
             children: [
               cell(t("APP_AUTH_TOKEN")),
-              cell(p(t("OPTIONAL", { bold: true, color: AMBER_TEXT })), { shading: { fill: AMBER_BG, type: ShadingType.CLEAR } }),
+              cell(t("OPTIONAL", { bold: true, color: AMBER_TEXT }), { shading: { fill: AMBER_BG, type: ShadingType.CLEAR } }),
               cell(t("Protects the server API routes. If set in the environment, any client request (except root and Nashmi webhooks) must provide this token via the header 'X-Auth-Token' or query parameter 'token'."))
             ]
           }),
@@ -139,7 +149,7 @@ const doc = new Document({
           new TableRow({
             children: [
               cell(t("NASHMI_KEY")),
-              cell(p(t("OPTIONAL", { bold: true, color: AMBER_TEXT })), { shading: { fill: AMBER_BG, type: ShadingType.CLEAR } }),
+              cell(t("OPTIONAL", { bold: true, color: AMBER_TEXT }), { shading: { fill: AMBER_BG, type: ShadingType.CLEAR } }),
               cell(t("Validates incoming webhook requests from the Nashmi AI Manager in the 'X-Integration-Key' header. Webhooks fail immediately if this key is missing on the server."))
             ]
           })
